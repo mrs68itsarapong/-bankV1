@@ -67,6 +67,31 @@ export function exportRequestsToExcel(
   XLSX.writeFile(wb, `medical-records-report-${fileDate}.xlsx`);
 }
 
+export function exportFullWorkbookForGoogleSheets(
+  previewRows: Record<string, (string | number | boolean)[][]>
+): void {
+  const wb = XLSX.utils.book_new();
+  const tabOrder = ['Members', 'Evaluations', 'Requests', 'Satisfaction'];
+
+  for (const tabName of tabOrder) {
+    const rows = previewRows[tabName];
+    if (rows && rows.length > 0) {
+      const ws = XLSX.utils.aoa_to_sheet(rows);
+      XLSX.utils.book_append_sheet(wb, ws, tabName);
+    }
+  }
+
+  for (const [tabName, rows] of Object.entries(previewRows)) {
+    if (!tabOrder.includes(tabName) && rows && rows.length > 0) {
+      const ws = XLSX.utils.aoa_to_sheet(rows);
+      XLSX.utils.book_append_sheet(wb, ws, tabName.slice(0, 31));
+    }
+  }
+
+  const fileDate = new Date().toISOString().split('T')[0];
+  XLSX.writeFile(wb, `google-sheets-medical-records-${fileDate}.xlsx`);
+}
+
 export function triggerPrintablePdfReport(): void {
   window.print();
 }

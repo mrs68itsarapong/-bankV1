@@ -176,17 +176,6 @@ export interface LineNotificationLog {
   timestamp: string;
 }
 
-export interface BackupSnapshotMeta {
-  id: string;
-  filename: string;
-  createdAt: string;
-  triggerType: 'scheduled_eod' | 'manual';
-  totalRecords: number;
-  sizeBytes: number;
-  sha256: string;
-  syncedToSheets: boolean;
-}
-
 export interface DailySummaryReport {
   date: string;
   totalToday: number;

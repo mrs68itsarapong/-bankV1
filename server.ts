@@ -2,16 +2,13 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { createApiApp, startEndOfDayBackupScheduler } from './server/app';
+import { createApiApp } from './server/app';
 
 dotenv.config();
 
 async function startServer() {
   const PORT = Number(process.env.PORT || 3000);
   const app = createApiApp();
-
-  // Automated End-of-Day Backup Scheduler (23:59 Asia/Bangkok)
-  startEndOfDayBackupScheduler();
 
   // --- VITE MIDDLEWARE OR PRODUCTION STATIC ---
   if (process.env.NODE_ENV === 'production') {

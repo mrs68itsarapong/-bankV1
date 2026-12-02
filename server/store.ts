@@ -5,7 +5,6 @@ import { hashPassword } from './cryptoAuth';
 import { calculateRequestFeeAndEta, maskNationalId } from '../src/shared/medicalRules';
 import type {
   AdminProfile,
-  BackupSnapshotMeta,
   HealthEvaluationResult,
   LineNotificationLog,
   MedicalRecordRequest,
@@ -31,14 +30,11 @@ export interface AppStoreState {
   satisfaction: SatisfactionRecord[];
   lineLogs: LineNotificationLog[];
   securityAlerts: SecurityAlert[];
-  backups: BackupSnapshotMeta[];
-  lastAutoBackupDate: string;
 }
 
 const DATA_DIR = process.env.VERCEL
   ? path.resolve('/tmp', 'pch-medrecords-data')
   : path.resolve(process.cwd(), 'data');
-const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
 
 const SAMPLE_ATTACHMENT: UploadedAttachment = {
@@ -120,7 +116,6 @@ function createSeedAdmins(): StoredAdmin[] {
 function createInitialState(): AppStoreState {
   const today = new Date();
   const todayIso = today.toISOString();
-  const todayDate = todayIso.split('T')[0];
 
   const etaTreatment = calculateRequestFeeAndEta('treatment', today);
   const etaLife = calculateRequestFeeAndEta('life_insurance', today);
@@ -360,8 +355,6 @@ function createInitialState(): AppStoreState {
     satisfaction,
     lineLogs,
     securityAlerts: [],
-    backups: [],
-    lastAutoBackupDate: todayDate,
   };
 }
 
@@ -369,7 +362,6 @@ let cachedState: AppStoreState | null = null;
 
 function ensureDirectories() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.mkdirSync(BACKUP_DIR, { recursive: true });
 }
 
 export function loadStore(): AppStoreState {
@@ -401,79 +393,9 @@ export function saveStore(state: AppStoreState): void {
   fs.renameSync(tempPath, STORE_PATH);
 }
 
-export function createBackupSnapshot(
-  triggerType: 'scheduled_eod' | 'manual'
-): BackupSnapshotMeta {
-  const state = loadStore();
-  ensureDirectories();
-  const now = new Date();
-  const stamp = now.toISOString().replace(/[:.]/g, '-');
-  const filename = `backup-${stamp}.json`;
-  const targetPath = path.resolve(BACKUP_DIR, filename);
-
-  // Strip password hashes from backup export for security hygiene
-  const sanitizedPayload = {
-    exportedAt: now.toISOString(),
-    triggerType,
-    members: state.members.map(({ passwordHash: _ph, ...rest }) => rest),
-    admins: state.admins.map(({ passwordHash: _ph, ...rest }) => rest),
-    requests: state.requests,
-    evaluations: state.evaluations,
-    satisfaction: state.satisfaction,
-    lineLogs: state.lineLogs,
-    securityAlerts: state.securityAlerts,
-  };
-
-  const jsonStr = JSON.stringify(sanitizedPayload, null, 2);
-  const sha256 = crypto.createHash('sha256').update(jsonStr).digest('hex');
-  fs.writeFileSync(targetPath, jsonStr, 'utf8');
-
-  const meta: BackupSnapshotMeta = {
-    id: `BKP-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
-    filename,
-    createdAt: now.toISOString(),
-    triggerType,
-    totalRecords:
-      state.members.length +
-      state.requests.length +
-      state.evaluations.length +
-      state.satisfaction.length,
-    sizeBytes: Buffer.byteLength(jsonStr, 'utf8'),
-    sha256,
-    syncedToSheets: false,
-  };
-
-  state.backups.unshift(meta);
-  state.backups = state.backups.slice(0, 30);
-  if (triggerType === 'scheduled_eod') {
-    state.lastAutoBackupDate = getBangkokDateString(now);
-  }
-  saveStore(state);
-  return meta;
-}
-
-export function resolveBackupFilePath(filename: string): string | null {
-  const safeName = path.basename(filename);
-  const resolved = path.resolve(BACKUP_DIR, safeName);
-  if (!resolved.startsWith(BACKUP_DIR + path.sep)) {
-    return null;
-  }
-  if (!fs.existsSync(resolved)) {
-    return null;
-  }
-  return resolved;
-}
-
 export function getBangkokDateString(date = new Date()): string {
   const bkk = new Date(date.getTime() + 7 * 60 * 60 * 1000);
   return bkk.toISOString().split('T')[0];
-}
-
-export function getBangkokTimeHHMM(date = new Date()): string {
-  const bkk = new Date(date.getTime() + 7 * 60 * 60 * 1000);
-  const hh = String(bkk.getUTCHours()).padStart(2, '0');
-  const mm = String(bkk.getUTCMinutes()).padStart(2, '0');
-  return `${hh}:${mm}`;
 }
 
 export function sanitizeAdmin(admin: StoredAdmin): AdminProfile {

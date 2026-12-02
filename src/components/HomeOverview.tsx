@@ -2,8 +2,8 @@ import React, { useState } from 'react';
 import {
   Activity,
   ArrowRight,
-  Clock,
   Download,
+  FileSpreadsheet,
   FileText,
   Search,
   ShieldCheck,
@@ -115,13 +115,13 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({ onNavigate }) => {
           </p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">สำรองข้อมูลคลาวด์อัตโนมัติ</p>
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">บันทึกลง Google Sheets</p>
           <p className="mt-2 flex items-center gap-2 font-mono text-lg font-bold tabular-nums text-slate-900 dark:text-white">
-            <Clock className="h-5 w-5 text-teal-700 dark:text-teal-400" aria-hidden="true" />
-            <span>ทุกวัน 23:59 น.</span>
+            <FileSpreadsheet className="h-5 w-5 text-teal-700 dark:text-teal-400" aria-hidden="true" />
+            <span>ซิงค์ข้อมูล 4 แท็บ</span>
           </p>
           <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
-            ซิงค์ Google Sheets และใช้งานออฟไลน์ได้
+            บันทึกสมาชิก ผลประเมิน คำขอ และความพึงพอใจลงชีต
           </p>
         </div>
       </section>

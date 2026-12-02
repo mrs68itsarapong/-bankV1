@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import path from 'node:path';
 import dotenv from 'dotenv';
 import express from 'express';
 import {
@@ -22,11 +21,8 @@ import {
   syncAllToGoogleSheets,
 } from './sheetsSync';
 import {
-  createBackupSnapshot,
   getBangkokDateString,
-  getBangkokTimeHHMM,
   loadStore,
-  resolveBackupFilePath,
   sanitizeAdmin,
   sanitizeMember,
   saveStore,
@@ -129,7 +125,6 @@ async function triggerSheetsSyncBackground() {
       evaluations: store.evaluations,
       requests: store.requests,
       satisfaction: store.satisfaction,
-      backups: store.backups,
     });
     if (result.success) {
       store.requests.forEach((r) => (r.syncedToSheets = true));
@@ -142,41 +137,37 @@ async function triggerSheetsSyncBackground() {
   }
 }
 
-export function startEndOfDayBackupScheduler() {
-  return setInterval(async () => {
-    try {
-      const store = loadStore();
-      const bkkDate = getBangkokDateString();
-      const bkkHHMM = getBangkokTimeHHMM();
-      if (bkkHHMM === '23:59' && store.lastAutoBackupDate !== bkkDate) {
-        const meta = createBackupSnapshot('scheduled_eod');
-        const syncRes = await syncAllToGoogleSheets({
-          members: store.members.map(sanitizeMember),
-          evaluations: store.evaluations,
-          requests: store.requests,
-          satisfaction: store.satisfaction,
-          backups: store.backups,
-        });
-        if (syncRes.success) {
-          meta.syncedToSheets = true;
-          saveStore(store);
-        }
-      }
-    } catch {
-      // Ignore transient scheduler tick errors
-    }
-  }, 45_000);
-}
-
 export function createApiApp(): express.Express {
   const app = express();
+  app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader(
+      'Access-Control-Allow-Methods',
+      'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+    );
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Google-Access-Token'
+    );
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '25mb' }));
 
   // Ensure initial store is loaded/seeded
   loadStore();
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, time: new Date().toISOString() });
+    const sheets = getSheetsConfigStatus();
+    res.json({
+      ok: true,
+      time: new Date().toISOString(),
+      environment: process.env.VERCEL ? 'vercel' : 'node',
+      spreadsheetId: sheets.spreadsheetId,
+    });
   });
 
   // --- AUTHENTICATION & 2FA & NEW DEVICE ALERTS ---
@@ -978,14 +969,12 @@ export function createApiApp(): express.Express {
         Evaluations: store.evaluations.length,
         Requests: store.requests.length,
         Satisfaction: store.satisfaction.length,
-        DailyBackups: store.backups.length,
       },
       previewRows: buildSpreadsheetRows({
         members: store.members.map(sanitizeMember),
         evaluations: store.evaluations,
         requests: store.requests,
         satisfaction: store.satisfaction,
-        backups: store.backups,
       }),
     });
   });
@@ -1066,7 +1055,6 @@ export function createApiApp(): express.Express {
           evaluations: store.evaluations,
           requests: store.requests,
           satisfaction: store.satisfaction,
-          backups: store.backups,
         },
         title
       );
@@ -1100,7 +1088,6 @@ export function createApiApp(): express.Express {
           evaluations: store.evaluations,
           requests: store.requests,
           satisfaction: store.satisfaction,
-          backups: store.backups,
         },
         {
           clientBearerToken: clientGoogleToken,
@@ -1122,7 +1109,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // --- LINE LOGS, SECURITY ALERTS & EOD CLOUD BACKUPS ---
+  // --- LINE LOGS & PDCA SECURITY ALERTS ---
   app.get('/api/admin/line/logs', requireAuth('admin'), (_req, res) => {
     const store = loadStore();
     res.json({ logs: store.lineLogs.slice(0, 50) });
@@ -1149,46 +1136,8 @@ export function createApiApp(): express.Express {
     res.json({ alerts: store.securityAlerts.slice(0, 50) });
   });
 
-  app.get('/api/admin/backups', requireAuth('admin'), (_req, res) => {
-    const store = loadStore();
-    res.json({
-      backups: store.backups,
-      lastAutoBackupDate: store.lastAutoBackupDate,
-      scheduleTimeBkk: '23:59',
-    });
-  });
-
-  app.post('/api/admin/backups/run', requireAuth('admin'), async (req, res) => {
-    const store = loadStore();
-    const clientGoogleToken =
-      typeof req.headers['x-google-access-token'] === 'string'
-        ? req.headers['x-google-access-token'].trim()
-        : undefined;
-    const meta = createBackupSnapshot('manual');
-    const syncRes = await syncAllToGoogleSheets(
-      {
-        members: store.members.map(sanitizeMember),
-        evaluations: store.evaluations,
-        requests: store.requests,
-        satisfaction: store.satisfaction,
-        backups: store.backups,
-      },
-      { clientBearerToken: clientGoogleToken }
-    );
-    if (syncRes.success) {
-      meta.syncedToSheets = true;
-      saveStore(store);
-    }
-    res.json({ backup: meta, sheetsSync: syncRes });
-  });
-
-  app.get('/api/admin/backups/:filename/download', requireAuth('admin'), (req, res) => {
-    const filePath = resolveBackupFilePath(req.params.filename);
-    if (!filePath) {
-      res.status(404).json({ error: 'ไม่พบไฟล์สำรองข้อมูล' });
-      return;
-    }
-    res.download(filePath, path.basename(filePath));
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found' });
   });
 
   return app;

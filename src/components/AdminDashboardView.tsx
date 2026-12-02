@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   Cloud,
   Copy,
-  Database,
   Download,
   ExternalLink,
   FilePlus2,
@@ -18,6 +17,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  Server,
   ShieldCheck,
   Users,
 } from 'lucide-react';
@@ -27,7 +27,6 @@ import {
 } from '../shared/medicalRules';
 import type {
   AdminProfile,
-  BackupSnapshotMeta,
   DailySummaryReport,
   LineNotificationLog,
   MedicalRecordRequest,
@@ -37,7 +36,11 @@ import type {
   UploadedAttachment,
 } from '../shared/types';
 import { getDeviceSignature } from '../utils/deviceFingerprint';
-import { exportRequestsToExcel, triggerPrintablePdfReport } from '../utils/exportReports';
+import {
+  exportFullWorkbookForGoogleSheets,
+  exportRequestsToExcel,
+  triggerPrintablePdfReport,
+} from '../utils/exportReports';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface AdminDashboardViewProps {
@@ -102,8 +105,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [admins, setAdmins] = useState<AdminProfile[]>([]);
   const [lineLogs, setLineLogs] = useState<LineNotificationLog[]>([]);
   const [alertsLog, setAlertsLog] = useState<SecurityAlert[]>(securityAlerts);
-  const [backups, setBackups] = useState<BackupSnapshotMeta[]>([]);
-  const [lastAutoBackupDate, setLastAutoBackupDate] = useState('');
   const [sheetsStatus, setSheetsStatus] = useState<{
     spreadsheetId: string;
     spreadsheetUrl: string;
@@ -111,7 +112,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     appsScriptConfigured: boolean;
     appsScriptTemplate: string;
     previewCounts: Record<string, number>;
+    previewRows?: Record<string, (string | number | boolean)[][]>;
   } | null>(null);
+  const [serverHealth, setServerHealth] = useState<{
+    status: 'checking' | 'connected' | 'error';
+    environment?: string;
+    time?: string;
+    message: string;
+  }>({
+    status: 'checking',
+    message: 'กำลังตรวจสอบการเชื่อมต่อเซิร์ฟเวอร์...',
+  });
 
   // Filters & Edit Modals
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -155,8 +166,13 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     spreadsheetUrl: string;
     sheets: Array<{ sheetId: number; title: string; rowCount: number; columnCount: number }>;
   } | null>(null);
+  const [lastCreatedSheet, setLastCreatedSheet] = useState<{
+    spreadsheetId: string;
+    spreadsheetUrl: string;
+    title: string;
+  } | null>(null);
   const [sheetsConfirmAction, setSheetsConfirmAction] = useState<{
-    type: 'sync' | 'create' | 'backup';
+    type: 'sync' | 'create';
     title: string;
     description: string;
     spreadsheetId: string;
@@ -167,16 +183,57 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [testLineMsg, setTestLineMsg] = useState('');
   const [copiedScript, setCopiedScript] = useState(false);
 
+  const checkServerHealth = useCallback(async () => {
+    setServerHealth({
+      status: 'checking',
+      message: 'กำลังทดสอบการเชื่อมต่อเซิร์ฟเวอร์...',
+    });
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        setServerHealth({
+          status: 'error',
+          message: `เซิร์ฟเวอร์ตอบกลับไม่ถูกต้อง (HTTP ${res.status})`,
+        });
+        return;
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        time?: string;
+        environment?: string;
+        spreadsheetId?: string;
+      };
+      if (data.ok) {
+        setServerHealth({
+          status: 'connected',
+          environment: data.environment || 'node',
+          time: data.time,
+          message: 'เชื่อมต่อเซิร์ฟเวอร์ API พร้อมใช้งาน',
+        });
+      } else {
+        setServerHealth({
+          status: 'error',
+          message: 'เซิร์ฟเวอร์ไม่พร้อมให้บริการ',
+        });
+      }
+    } catch {
+      setServerHealth({
+        status: 'error',
+        message: 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ /api/health ได้',
+      });
+    }
+  }, []);
+
   const loadConsoleData = useCallback(async () => {
     if (!adminToken) return;
     const headers = { Authorization: `Bearer ${adminToken}` };
     try {
-      const [reqRes, admRes, satRes, lineRes, bkpRes, shRes, altRes] = await Promise.all([
+      const [reqRes, admRes, satRes, lineRes, shRes, altRes] = await Promise.all([
         fetch('/api/admin/requests', { headers }),
         fetch('/api/admins', { headers }),
         fetch('/api/satisfaction/stats'),
         fetch('/api/admin/line/logs', { headers }),
-        fetch('/api/admin/backups', { headers }),
         fetch('/api/sheets/status'),
         fetch('/api/admin/security-alerts', { headers }),
       ]);
@@ -200,14 +257,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         const d = (await lineRes.json()) as { logs: LineNotificationLog[] };
         setLineLogs(d.logs);
       }
-      if (bkpRes.ok) {
-        const d = (await bkpRes.json()) as {
-          backups: BackupSnapshotMeta[];
-          lastAutoBackupDate: string;
-        };
-        setBackups(d.backups);
-        setLastAutoBackupDate(d.lastAutoBackupDate);
-      }
       if (shRes.ok) {
         const d = await shRes.json();
         setSheetsStatus(d);
@@ -216,10 +265,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         const d = (await altRes.json()) as { alerts: SecurityAlert[] };
         setAlertsLog(d.alerts);
       }
+      await checkServerHealth();
     } catch {
-      // Resilient offline handling
+      setServerHealth({
+        status: 'error',
+        message: 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้ในขณะนี้',
+      });
     }
-  }, [adminToken]);
+  }, [adminToken, checkServerHealth]);
 
   useEffect(() => {
     if (currentAdmin && adminToken) {
@@ -400,7 +453,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       { label: 'Evaluations (ประวัติการประเมิน)', count: counts.Evaluations ?? 0 },
       { label: 'Requests (คำขอประวัติการรักษา)', count: counts.Requests ?? 0 },
       { label: 'Satisfaction (ผลความพึงพอใจ)', count: counts.Satisfaction ?? 0 },
-      { label: 'DailyBackups (สแนปช็อตสำรองข้อมูล)', count: counts.DailyBackups ?? 0 },
     ];
   };
 
@@ -435,41 +487,58 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const requestConfirmSyncSheets = () => {
     setSheetsConfirmAction({
       type: 'sync',
-      title: 'ยืนยันการซิงค์และเขียนทับข้อมูลลง Google Sheets',
-      description: `ระบบจะสร้างแท็บที่ยังไม่มีและอัปเดตข้อมูลทั้ง 5 แท็บลงในสเปรดชีต ID: ${activeSpreadsheetId}${
+      title: 'ยืนยันการซิงค์และบันทึกข้อมูลลง Google Sheets',
+      description: `ระบบจะสร้างแท็บที่ยังไม่มีและบันทึกข้อมูลทั้ง 4 แท็บลงในสเปรดชีต ID: ${activeSpreadsheetId}${
         googleAccessToken ? ' (ผ่านบัญชี Google ที่เชื่อมต่อ)' : ''
       }`,
       spreadsheetId: activeSpreadsheetId,
-      tabs: ['Members', 'Evaluations', 'Requests', 'Satisfaction', 'DailyBackups'],
+      tabs: ['Members', 'Evaluations', 'Requests', 'Satisfaction'],
       recordSummary: buildRecordSummary(),
       newSpreadsheetTitle: '',
     });
   };
 
   const requestConfirmCreateSpreadsheet = () => {
+    if (!googleAccessToken) {
+      setCloudFeedback('กรุณาลงชื่อเข้าใช้ด้วย Google ก่อนสร้างไฟล์ Google Sheet ใหม่บน Google Drive');
+      onGoogleSignIn();
+      return;
+    }
     const defaultTitle = `ระบบขอประวัติการรักษา_${new Date().toISOString().slice(0, 10)}`;
     setSheetsConfirmAction({
       type: 'create',
-      title: 'ยืนยันการสร้างสเปรดชีตใหม่บน Google Drive',
+      title: 'ยืนยันการสร้างไฟล์ Google Sheet ใหม่บน Google Drive',
       description:
-        'ระบบจะสร้างไฟล์ Google Sheets ใหม่ใน Google Drive ของบัญชีที่เชื่อมต่อ พร้อมสร้าง 5 แท็บและนำเข้าข้อมูลปัจจุบันทั้งหมด',
+        'ระบบจะสร้างไฟล์ Google Sheets ใหม่ใน Google Drive ของบัญชีที่เชื่อมต่อ พร้อมสร้าง 4 แท็บและบันทึกข้อมูลปัจจุบันทั้งหมดลงในไฟล์',
       spreadsheetId: '(สร้างไฟล์ใหม่)',
-      tabs: ['Members', 'Evaluations', 'Requests', 'Satisfaction', 'DailyBackups'],
+      tabs: ['Members', 'Evaluations', 'Requests', 'Satisfaction'],
       recordSummary: buildRecordSummary(),
       newSpreadsheetTitle: defaultTitle,
     });
   };
 
-  const requestConfirmRunBackup = () => {
-    setSheetsConfirmAction({
-      type: 'backup',
-      title: 'ยืนยันการสำรองข้อมูลและซิงค์ขึ้น Google Sheets',
-      description: `ระบบจะสร้างไฟล์สำรองข้อมูลพร้อมค่าตรวจสอบ SHA-256 และบันทึกสรุปไปยังแท็บ DailyBackups รวมถึงซิงค์ข้อมูลลงสเปรดชีต ID: ${activeSpreadsheetId}`,
-      spreadsheetId: activeSpreadsheetId,
-      tabs: ['Members', 'Evaluations', 'Requests', 'Satisfaction', 'DailyBackups'],
-      recordSummary: buildRecordSummary(),
-      newSpreadsheetTitle: '',
-    });
+  const handleExportGoogleSheetsWorkbook = async () => {
+    setCloudFeedback(null);
+    let previewRows = sheetsStatus?.previewRows;
+    if (!previewRows) {
+      try {
+        const res = await fetch('/api/sheets/status');
+        if (res.ok) {
+          const data = await res.json();
+          setSheetsStatus(data);
+          previewRows = data.previewRows;
+        }
+      } catch {
+        setCloudFeedback('ไม่สามารถดึงข้อมูลจากเซิร์ฟเวอร์เพื่อสร้างไฟล์ได้');
+        return;
+      }
+    }
+    if (!previewRows) {
+      setCloudFeedback('ไม่พบข้อมูลสำหรับสร้างไฟล์สเปรดชีต');
+      return;
+    }
+    exportFullWorkbookForGoogleSheets(previewRows);
+    setCloudFeedback('ดาวน์โหลดไฟล์ .xlsx (4 แท็บพร้อมนำเข้า Google Sheets) เรียบร้อยแล้ว');
   };
 
   const executeConfirmedSheetsAction = async () => {
@@ -494,7 +563,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           headers,
           body: JSON.stringify({ spreadsheetId: action.spreadsheetId }),
         });
-        const data = (await res.json()) as { message?: string; error?: string };
+        const data = (await res.json()) as {
+          message?: string;
+          error?: string;
+          spreadsheetId?: string;
+          spreadsheetUrl?: string;
+        };
         setCloudFeedback(data.message || data.error || 'ดำเนินการซิงค์แล้ว');
         await loadConsoleData();
       } else if (action.type === 'create') {
@@ -506,31 +580,23 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         const data = (await res.json()) as {
           success?: boolean;
           spreadsheetId?: string;
+          spreadsheetUrl?: string;
+          title?: string;
           message?: string;
           error?: string;
         };
         if (res.ok && data.spreadsheetId) {
           setActiveSpreadsheetId(data.spreadsheetId);
+          setLastCreatedSheet({
+            spreadsheetId: data.spreadsheetId,
+            spreadsheetUrl:
+              data.spreadsheetUrl ||
+              `https://docs.google.com/spreadsheets/d/${data.spreadsheetId}/edit`,
+            title: data.title || action.newSpreadsheetTitle,
+          });
         }
-        setCloudFeedback(data.message || data.error || 'สร้างสเปรดชีตใหม่แล้ว');
+        setCloudFeedback(data.message || data.error || 'สร้างไฟล์ Google Sheet ใหม่แล้ว');
         await loadConsoleData();
-      } else if (action.type === 'backup') {
-        const res = await fetch('/api/admin/backups/run', {
-          method: 'POST',
-          headers,
-        });
-        const data = (await res.json()) as {
-          backup?: BackupSnapshotMeta;
-          sheetsSync?: { message?: string; success?: boolean };
-        };
-        if (res.ok && data.backup) {
-          setCloudFeedback(
-            `สำรองข้อมูลสำเร็จ: ${data.backup.filename} (SHA-256: ${data.backup.sha256.slice(0, 12)}...)${
-              data.sheetsSync?.message ? ` · ${data.sheetsSync.message}` : ''
-            }`
-          );
-          await loadConsoleData();
-        }
       }
     } catch {
       setCloudFeedback('เกิดข้อผิดพลาดในการดำเนินการกับ Google Sheets');
@@ -761,7 +827,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           [
             { id: 'requests', label: 'สรุปรายวันและคำขอ', icon: RefreshCw },
             { id: 'admins', label: 'จัดการผู้ดูแล 6 บัญชี & รหัสผ่าน', icon: Users },
-            { id: 'cloud', label: 'Google Sheets & สำรองข้อมูลคลาวด์', icon: Database },
+            { id: 'cloud', label: 'เชื่อมต่อเซิร์ฟเวอร์ & Google Sheets', icon: Server },
             { id: 'security', label: 'แจ้งเตือน LINE & ความปลอดภัย PDCA', icon: ShieldCheck },
           ] as const
         ).map((tab) => {
@@ -1164,7 +1230,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: GOOGLE SHEETS & AUTOMATED CLOUD BACKUP */}
+      {/* TAB 3: SERVER CONNECTION & GOOGLE SHEETS */}
       {activeTab === 'cloud' && (
         <div className="space-y-6">
           {cloudFeedback && (
@@ -1173,13 +1239,48 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             </div>
           )}
 
+          {/* Server Connection Status Banner */}
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-start gap-3">
+              <Server
+                className={`mt-0.5 h-5 w-5 shrink-0 ${
+                  serverHealth.status === 'connected'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : serverHealth.status === 'error'
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                }`}
+                aria-hidden="true"
+              />
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  สถานะการเชื่อมต่อเซิร์ฟเวอร์: {serverHealth.message}
+                </h2>
+                <p className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400">
+                  สภาพแวดล้อม: {serverHealth.environment || 'node'} · ปลายทาง API: /api/health
+                  {serverHealth.time
+                    ? ` · ตรวจล่าสุด ${new Date(serverHealth.time).toLocaleTimeString('th-TH')}`
+                    : ''}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void checkServerHealth()}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>ทดสอบเชื่อมต่อเซิร์ฟเวอร์</span>
+            </button>
+          </div>
+
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* Google Sheets Panel */}
+            {/* Google Sheets Creation & Sync Panel */}
             <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 lg:col-span-6">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 text-base font-bold text-slate-900 dark:text-white">
                   <FileSpreadsheet className="h-5 w-5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
-                  <span>เชื่อมต่อ Google Sheets (OAuth 2.0)</span>
+                  <span>สร้างไฟล์และบันทึกลง Google Sheets</span>
                 </h2>
                 <a
                   href={`https://docs.google.com/spreadsheets/d/${activeSpreadsheetId}/edit`}
@@ -1222,7 +1323,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 ) : (
                   <div className="space-y-2.5">
                     <p className="text-xs text-slate-600 dark:text-slate-300">
-                      ลงชื่อเข้าใช้ด้วยบัญชี Google ที่มีสิทธิ์เข้าถึงสเปรดชีต เพื่อซิงค์ข้อมูลสมาชิก การประเมินสุขภาพ คำร้อง และประวัติสำรองข้อมูลเข้าสู่ Google Sheets โดยตรง
+                      ลงชื่อเข้าใช้ด้วยบัญชี Google เพื่อสร้างไฟล์ Google Sheet ใหม่บน Google Drive และบันทึกข้อมูลสมาชิก ผลประเมิน คำร้อง และความพึงพอใจลงในชีตโดยตรง
                     </p>
                     <GoogleSignInButton
                       onClick={onGoogleSignIn}
@@ -1258,7 +1359,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   )}
                 </div>
                 {sheetsStatus && (
-                  <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-xs text-slate-600 dark:text-slate-300 sm:grid-cols-3">
+                  <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-xs text-slate-600 dark:text-slate-300 sm:grid-cols-4">
                     {Object.entries(sheetsStatus.previewCounts).map(([tab, count]) => (
                       <div key={tab} className="font-mono tabular-nums">
                         {tab}: <strong>{count}</strong>
@@ -1280,9 +1381,80 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </div>
               )}
 
-              <form onSubmit={handleSaveAppsScriptUrl} className="space-y-2">
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={cloudBusy}
+                  onClick={requestConfirmSyncSheets}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50 dark:bg-teal-600"
+                >
+                  <Cloud className="h-4 w-4" aria-hidden="true" />
+                  <span>บันทึกข้อมูลลง Google Sheets เป้าหมาย</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={cloudBusy}
+                  onClick={requestConfirmCreateSpreadsheet}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-teal-700 bg-white px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-50 disabled:opacity-50 dark:border-teal-500 dark:bg-slate-900 dark:text-teal-300"
+                >
+                  <FilePlus2 className="h-4 w-4" aria-hidden="true" />
+                  <span>สร้างไฟล์ Google Sheet ใหม่บน Google Drive</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={cloudBusy}
+                  onClick={() => void handleExportGoogleSheetsWorkbook()}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-200"
+                >
+                  <Download className="h-4 w-4" aria-hidden="true" />
+                  <span>ดาวน์โหลดไฟล์สำหรับ Google Sheets (.xlsx)</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Created Sheet Link, 4-Tab Schema & Apps Script Bridge */}
+            <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 lg:col-span-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="flex items-center gap-2 text-base font-bold text-slate-900 dark:text-white">
+                  <CheckCircle2 className="h-5 w-5 text-teal-700 dark:text-teal-400" aria-hidden="true" />
+                  <span>ไฟล์บันทึก Google Sheets และโครงสร้าง 4 แท็บ</span>
+                </h2>
+              </div>
+
+              {lastCreatedSheet && (
+                <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 text-xs dark:border-emerald-700 dark:bg-emerald-950/40">
+                  <p className="font-bold text-emerald-900 dark:text-emerald-200">
+                    สร้างไฟล์ Google Sheet ใหม่สำเร็จ: {lastCreatedSheet.title}
+                  </p>
+                  <p className="mt-1 font-mono text-emerald-800 dark:text-emerald-300">
+                    ID: {lastCreatedSheet.spreadsheetId}
+                  </p>
+                  <a
+                    href={lastCreatedSheet.spreadsheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800"
+                  >
+                    <span>เปิดไฟล์ Google Sheet ที่สร้างใหม่</span>
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                </div>
+              )}
+
+              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-slate-50 px-4 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-800/40">
+                {buildRecordSummary().map((item) => (
+                  <div key={item.label} className="flex items-center justify-between py-2.5 text-xs">
+                    <span className="font-medium text-slate-800 dark:text-slate-200">{item.label}</span>
+                    <span className="font-mono font-semibold tabular-nums text-teal-800 dark:text-teal-300">
+                      {item.count} รายการ
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <form onSubmit={handleSaveAppsScriptUrl} className="space-y-2 border-t border-slate-100 pt-4 dark:border-slate-800">
                 <label htmlFor="gas-url" className="block text-xs font-medium text-slate-700 dark:text-slate-200">
-                  Google Apps Script Web App URL (ทางเลือกสำหรับซิงค์ตรงเข้าชีต)
+                  Google Apps Script Web App URL (ทางเลือกสำหรับบันทึกตรงเข้าชีตโดยไม่ต้องล็อกอินซ้ำ)
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -1302,115 +1474,20 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </div>
               </form>
 
-              <div className="flex flex-wrap gap-2">
+              {sheetsStatus?.appsScriptTemplate && (
                 <button
                   type="button"
-                  disabled={cloudBusy}
-                  onClick={requestConfirmSyncSheets}
-                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50 dark:bg-teal-600"
+                  onClick={() => {
+                    navigator.clipboard.writeText(sheetsStatus.appsScriptTemplate);
+                    setCopiedScript(true);
+                    setTimeout(() => setCopiedScript(false), 2500);
+                  }}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                 >
-                  <Cloud className="h-4 w-4" aria-hidden="true" />
-                  <span>สร้างแท็บและซิงค์ข้อมูลลง Google Sheets</span>
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{copiedScript ? 'คัดลอก Code.gs แล้ว' : 'คัดลอกสคริปต์ Apps Script (Code.gs)'}</span>
                 </button>
-                {googleAccessToken && (
-                  <button
-                    type="button"
-                    disabled={cloudBusy}
-                    onClick={requestConfirmCreateSpreadsheet}
-                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-teal-700 bg-white px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-50 disabled:opacity-50 dark:border-teal-500 dark:bg-slate-900 dark:text-teal-300"
-                  >
-                    <FilePlus2 className="h-4 w-4" aria-hidden="true" />
-                    <span>สร้างสเปรดชีตใหม่บน Google Drive</span>
-                  </button>
-                )}
-                {sheetsStatus?.appsScriptTemplate && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard.writeText(sheetsStatus.appsScriptTemplate);
-                      setCopiedScript(true);
-                      setTimeout(() => setCopiedScript(false), 2500);
-                    }}
-                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                  >
-                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{copiedScript ? 'คัดลอก Code.gs แล้ว' : 'คัดลอกสคริปต์ Apps Script'}</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Automated End-of-Day Cloud Backup */}
-            <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 lg:col-span-6">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="flex items-center gap-2 text-base font-bold text-slate-900 dark:text-white">
-                  <Database className="h-5 w-5 text-teal-700 dark:text-teal-400" aria-hidden="true" />
-                  <span>ระบบสำรองข้อมูลอัตโนมัติทุกสิ้นวัน</span>
-                </h2>
-                <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                  กำหนดเวลา: 23:59 น. (UTC+7)
-                </span>
-              </div>
-
-              <p className="text-xs text-slate-600 dark:text-slate-300">
-                ระบบจะสร้างสแนปช็อตฐานข้อมูลทั้งหมดพร้อมค่าตรวจสอบความถูกต้อง SHA-256 และส่งสำรองลงแท็บ{' '}
-                <span className="font-mono">DailyBackups</span> ใน Google Sheets อัตโนมัติทุกสิ้นวัน (ล่าสุด: {lastAutoBackupDate || '-'})
-              </p>
-
-              <button
-                type="button"
-                disabled={cloudBusy}
-                onClick={requestConfirmRunBackup}
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-teal-600"
-              >
-                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                <span>สำรองข้อมูลทันที (Manual Cloud Backup)</span>
-              </button>
-
-              <div className="divide-y divide-slate-100 border-t border-slate-100 pt-2 dark:divide-slate-800 dark:border-slate-800">
-                {backups.length === 0 ? (
-                  <p className="py-3 text-xs text-slate-500 dark:text-slate-400">
-                    ยังไม่มีประวัติสำรองข้อมูล กด "สำรองข้อมูลทันที" เพื่อทดสอบสร้างสแนปช็อตแรก
-                  </p>
-                ) : (
-                  backups.slice(0, 5).map((b) => (
-                    <div key={b.id} className="flex items-center justify-between gap-2 py-2.5 text-xs">
-                      <div className="min-w-0">
-                        <p className="truncate font-mono font-semibold text-slate-900 dark:text-white">
-                          {b.filename}
-                        </p>
-                        <p className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          {b.totalRecords} รายการ · {(b.sizeBytes / 1024).toFixed(1)} KB · {b.sha256.slice(0, 10)}...
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          if (!adminToken) return;
-                          const res = await fetch(
-                            `/api/admin/backups/${encodeURIComponent(b.filename)}/download`,
-                            { headers: { Authorization: `Bearer ${adminToken}` } }
-                          );
-                          if (!res.ok) return;
-                          const blob = await res.blob();
-                          const url = URL.createObjectURL(blob);
-                          const a = document.createElement('a');
-                          a.href = url;
-                          a.download = b.filename;
-                          document.body.appendChild(a);
-                          a.click();
-                          a.remove();
-                          URL.revokeObjectURL(url);
-                        }}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
-                      >
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>ดาวน์โหลด</span>
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
+              )}
             </div>
           </div>
         </div>
@@ -1485,9 +1562,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </p>
               </div>
               <div className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
-                <p className="font-bold text-teal-800 dark:text-teal-300">Act (สำรองข้อมูลคลาวด์)</p>
+                <p className="font-bold text-teal-800 dark:text-teal-300">Act (บันทึกข้อมูลสู่ Google Sheets)</p>
                 <p className="mt-1 text-slate-600 dark:text-slate-300">
-                  สำรองข้อมูลอัตโนมัติสิ้นวันพร้อม Checksum SHA-256
+                  ซิงค์และบันทึกข้อมูล 4 แท็บสู่ Google Sheets และส่งออกไฟล์รายงานมาตรฐาน
                 </p>
               </div>
             </div>

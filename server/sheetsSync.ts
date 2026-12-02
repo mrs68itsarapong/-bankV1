@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import { TARGET_SPREADSHEET_ID } from '../src/shared/medicalRules';
 import type {
-  BackupSnapshotMeta,
   HealthEvaluationResult,
   MedicalRecordRequest,
   MemberProfile,
@@ -30,7 +29,7 @@ export interface LiveSpreadsheetInspection {
   }>;
 }
 
-const REQUIRED_TABS = ['Members', 'Evaluations', 'Requests', 'Satisfaction', 'DailyBackups'] as const;
+const REQUIRED_TABS = ['Members', 'Evaluations', 'Requests', 'Satisfaction'] as const;
 
 let dynamicAppsScriptUrl = process.env.GOOGLE_APPS_SCRIPT_URL || '';
 
@@ -105,10 +104,15 @@ async function ensureTabsAndWriteGoogleApi(
     throw new Error(`Google Sheets API error (${metaRes.status}): ${errText.slice(0, 200)}`);
   }
   const meta = (await metaRes.json()) as {
-    sheets?: Array<{ properties?: { title?: string } }>;
+    sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
   };
-  const existingTitles = new Set((meta.sheets || []).map((s) => s.properties?.title).filter(Boolean));
-  const missingTabs = REQUIRED_TABS.filter((t) => !existingTitles.has(t));
+  const sheetIdMap = new Map<string, number>();
+  for (const s of meta.sheets || []) {
+    if (s.properties?.title && typeof s.properties.sheetId === 'number') {
+      sheetIdMap.set(s.properties.title, s.properties.sheetId);
+    }
+  }
+  const missingTabs = REQUIRED_TABS.filter((t) => !sheetIdMap.has(t));
 
   if (missingTabs.length > 0) {
     const batchRes = await fetch(
@@ -129,10 +133,28 @@ async function ensureTabsAndWriteGoogleApi(
     if (!batchRes.ok) {
       throw new Error(`ไม่สามารถสร้างแท็บใน Google Sheets ได้ (${batchRes.status})`);
     }
+    const batchData = (await batchRes.json()) as {
+      replies?: Array<{ addSheet?: { properties?: { sheetId?: number; title?: string } } }>;
+    };
+    for (const reply of batchData.replies || []) {
+      const p = reply.addSheet?.properties;
+      if (p?.title && typeof p.sheetId === 'number') {
+        sheetIdMap.set(p.title, p.sheetId);
+      }
+    }
   }
 
   const syncedCounts: Record<string, number> = {};
   for (const [tabName, rows] of Object.entries(sheetsPayload)) {
+    const clearRange = encodeURIComponent(`${tabName}!A:Z`);
+    await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${clearRange}:clear`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+
     const range = encodeURIComponent(`${tabName}!A1`);
     const updateRes = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueInputOption=USER_ENTERED`,
@@ -151,11 +173,41 @@ async function ensureTabsAndWriteGoogleApi(
     syncedCounts[tabName] = Math.max(0, rows.length - 1);
   }
 
+  // Format header rows as bold
+  const boldRequests = Object.keys(sheetsPayload)
+    .map((tabName) => {
+      const sheetId = sheetIdMap.get(tabName);
+      if (typeof sheetId !== 'number') return null;
+      return {
+        repeatCell: {
+          range: { sheetId, startRowIndex: 0, endRowIndex: 1 },
+          cell: { userEnteredFormat: { textFormat: { bold: true } } },
+          fields: 'userEnteredFormat.textFormat.bold',
+        },
+      };
+    })
+    .filter(Boolean);
+
+  if (boldRequests.length > 0) {
+    await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ requests: boldRequests }),
+      }
+    ).catch(() => {});
+  }
+
   return {
     success: true,
     mode: 'service_account',
     spreadsheetId,
-    message: `ซิงค์ข้อมูลและสร้างโครงสร้างแท็บลง Google Sheets ID ${spreadsheetId} สำเร็จ`,
+    spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+    message: `บันทึกข้อมูลและสร้างแท็บลง Google Sheets ID ${spreadsheetId} สำเร็จ`,
     syncedCounts,
   };
 }
@@ -165,7 +217,6 @@ export function buildSpreadsheetRows(data: {
   evaluations: HealthEvaluationResult[];
   requests: MedicalRecordRequest[];
   satisfaction: SatisfactionRecord[];
-  backups: BackupSnapshotMeta[];
 }): Record<string, (string | number | boolean)[][]> {
   return {
     Members: [
@@ -241,18 +292,6 @@ export function buildSpreadsheetRows(data: {
         s.createdAt,
       ]),
     ],
-    DailyBackups: [
-      ['BackupID', 'ไฟล์สำรอง', 'ประเภท', 'จำนวนรายการทั้งหมด', 'ขนาด (Bytes)', 'SHA-256 Checksum', 'เวลาที่สำรอง'],
-      ...data.backups.map((b) => [
-        b.id,
-        b.filename,
-        b.triggerType === 'scheduled_eod' ? 'อัตโนมัติสิ้นวัน (23:59)' : 'สำรองด้วยตนเอง',
-        b.totalRecords,
-        b.sizeBytes,
-        b.sha256,
-        b.createdAt,
-      ]),
-    ],
   };
 }
 
@@ -306,7 +345,6 @@ export async function createNewGoogleSpreadsheet(
     evaluations: HealthEvaluationResult[];
     requests: MedicalRecordRequest[];
     satisfaction: SatisfactionRecord[];
-    backups: BackupSnapshotMeta[];
   },
   customTitle?: string
 ): Promise<SheetsSyncResult> {
@@ -357,7 +395,7 @@ export async function createNewGoogleSpreadsheet(
       created.spreadsheetUrl ||
       `https://docs.google.com/spreadsheets/d/${created.spreadsheetId}/edit`,
     title: created.properties?.title || title,
-    message: `สร้างสเปรดชีตใหม่ "${created.properties?.title || title}" (${created.spreadsheetId}) และบันทึกข้อมูลทั้ง 5 แท็บสำเร็จ`,
+    message: `สร้างไฟล์ Google Sheet "${created.properties?.title || title}" (${created.spreadsheetId}) และบันทึกข้อมูลทั้ง 4 แท็บสำเร็จ`,
   };
 }
 
@@ -367,7 +405,6 @@ export async function syncAllToGoogleSheets(
     evaluations: HealthEvaluationResult[];
     requests: MedicalRecordRequest[];
     satisfaction: SatisfactionRecord[];
-    backups: BackupSnapshotMeta[];
   },
   options?: { clientBearerToken?: string; spreadsheetId?: string }
 ): Promise<SheetsSyncResult> {
@@ -413,13 +450,13 @@ export async function syncAllToGoogleSheets(
       success: true,
       mode: 'apps_script',
       spreadsheetId,
-      message: `ซิงค์ข้อมูลผ่าน Google Apps Script ไปยัง Google Sheets ID ${spreadsheetId} สำเร็จ`,
+      spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+      message: `บันทึกข้อมูลผ่าน Google Apps Script ไปยัง Google Sheets ID ${spreadsheetId} สำเร็จ`,
       syncedCounts: {
         Members: data.members.length,
         Evaluations: data.evaluations.length,
         Requests: data.requests.length,
         Satisfaction: data.satisfaction.length,
-        DailyBackups: data.backups.length,
       },
     };
   }
@@ -429,15 +466,16 @@ export async function syncAllToGoogleSheets(
     success: false,
     mode: 'offline_queued',
     spreadsheetId,
+    spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
     message:
-      'ยังไม่ได้เชื่อมต่อ Service Account หรือ Apps Script URL — ข้อมูลถูกบันทึกอย่างปลอดภัยบนเซิร์ฟเวอร์และพร้อมซิงค์ไปยัง Google Sheets ID ' +
-      spreadsheetId,
+      'กรุณากด "Sign in with Google" เพื่อรับสิทธิ์บันทึกข้อมูลลง Google Sheets ID ' +
+      spreadsheetId +
+      ' หรือดาวน์โหลดไฟล์ .xlsx เพื่อนำไปเปิดใน Google Sheets ได้ทันที',
     syncedCounts: {
       Members: data.members.length,
       Evaluations: data.evaluations.length,
       Requests: data.requests.length,
       Satisfaction: data.satisfaction.length,
-      DailyBackups: data.backups.length,
     },
   };
 }
